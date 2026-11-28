@@ -157,7 +157,6 @@
               :disabled="!voiceAvailable || listening || waitingVoice || !!busy" @click="listen">
               {{ listening ? 'Mendengarkan…' : '🎙 Perintah suara' }}
             </button>
-            <p class="mt-2 text-sm text-slate-400">Jemuran: ucapkan “keluarkan jemuran” atau “tarik jemuran”.</p>
             <p class="mt-2 text-sm text-slate-300" role="status">{{ voiceMessage }}</p>
           </section>
 
