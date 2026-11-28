@@ -152,6 +152,14 @@
           </div>
 
 
+          <section class="mb-5 rounded-2xl border border-indigo-400/30 p-4">
+            <button type="button" class="rounded-xl bg-indigo-600 px-4 py-2 font-bold disabled:opacity-50"
+              :disabled="!voiceAvailable || listening || !!busy" @click="listen">
+              {{ listening ? 'Mendengarkan…' : '🎙 Perintah suara' }}
+            </button>
+            <p class="mt-2 text-sm text-slate-300" role="status">{{ voiceMessage }}</p>
+          </section>
+
           <!-- 4 DEVICE -->
           <div
             class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4"
@@ -636,7 +644,11 @@ async function refresh() {
 // Python baru mengubah smart_city_state.
 // ============================================================
 
-async function toggleDevice(device) {
+function toggleDevice(device) {
+  return queueDevice(device, !Boolean(state.value[device]))
+}
+
+async function queueDevice(device, desired) {
 
   if (busy.value) {
     return
@@ -649,14 +661,6 @@ async function toggleDevice(device) {
 
 
   try {
-
-    // ========================================================
-    // TENTUKAN TARGET
-    // ========================================================
-
-    const desired =
-      !Boolean(state.value[device])
-
 
     // ========================================================
     // INSERT COMMAND
@@ -702,6 +706,7 @@ async function toggleDevice(device) {
     // ========================================================
 
     await refresh()
+    return true
 
 
   } catch (error) {
@@ -722,6 +727,82 @@ async function toggleDevice(device) {
 
 }
 
+
+// ============================================================
+// PERINTAH SUARA
+const Recognition = typeof window === 'undefined' ? null :
+  (window.SpeechRecognition || window.webkitSpeechRecognition)
+const voiceAvailable = Boolean(Recognition && window.isSecureContext)
+const listening = ref(false)
+const voiceMessage = ref(voiceAvailable
+  ? 'Tekan mikrofon, lalu ucapkan satu perintah, misalnya “nyalakan lampu jalan”.'
+  : 'Untuk memakai mikrofon, buka dashboard melalui HTTPS atau localhost di browser yang mendukung pengenalan suara.')
+let recognition = null
+
+function parseVoice(text) {
+  const phrase = text.toLowerCase().trim().replace(/[.!?,]+$/g, '').trim()
+    .replace(/\s+/g, ' ').replace(/^(?:tolong|coba) /, '')
+  const lamp = /^(nyalakan|hidupkan|nyalain|hidupin|matikan|matiin|padamkan) lampu (rumah|jalan)$/.exec(phrase)
+  if (lamp) return ['lampu_' + lamp[2], /^(nyala|hidup)/.test(lamp[1])]
+  const door = /^(buka|bukakan|tutup|tutupkan) pintu(?: rumah)?$/.exec(phrase)
+  if (door) return ['pintu', door[1].startsWith('buka')]
+  const laundry = /^(keluarkan|keluarin|tarik|masukkan|masukin) jemuran$/.exec(phrase)
+  if (laundry) return ['jemuran', laundry[1].startsWith('keluar')]
+  return null
+}
+
+function listen() {
+  if (!voiceAvailable || recognition || busy.value) return
+  const session = new Recognition()
+  recognition = session
+  session.lang = 'id-ID'
+  session.continuous = false
+  session.interimResults = false
+  listening.value = true
+  let handled = false
+  voiceMessage.value = 'Silakan bicara…'
+
+  session.onresult = async event => {
+    const result = event.results[event.resultIndex]
+    if (handled || !result?.isFinal) return
+    handled = true
+    const text = result[0].transcript
+    const command = parseVoice(text)
+    if (!command) {
+      voiceMessage.value = '“' + text + '” belum dikenali. Coba satu aksi dan satu perangkat.'
+      return
+    }
+    if (busy.value) {
+      voiceMessage.value = 'Perangkat sedang diproses. Ulangi perintah sebentar lagi.'
+      return
+    }
+    voiceMessage.value = 'Terdengar “' + text + '”. Mengirim perintah…'
+    const queued = await queueDevice(...command)
+    voiceMessage.value = queued ? '“' + text + '” masuk antrean.' : 'Gagal mengirim perintah. Coba lagi.'
+  }
+  session.onerror = event => {
+    if (handled) return
+    handled = true
+    const messages = {
+      'not-allowed': 'Izinkan akses mikrofon di browser, lalu coba lagi.',
+      'audio-capture': 'Mikrofon tidak tersedia. Periksa perangkat input.',
+      'network': 'Layanan suara gagal terhubung. Periksa koneksi lalu coba lagi.'
+    }
+    voiceMessage.value = messages[event.error] || 'Suara belum terbaca. Tekan mikrofon untuk mengulang.'
+  }
+  session.onend = () => {
+    recognition = null
+    listening.value = false
+    if (!handled) voiceMessage.value = 'Suara belum terbaca. Tekan mikrofon untuk mengulang.'
+  }
+  try {
+    session.start()
+  } catch {
+    recognition = null
+    listening.value = false
+    voiceMessage.value = 'Mikrofon gagal dimulai. Periksa izin browser lalu coba lagi.'
+  }
+}
 
 // ============================================================
 // FORMAT TIME
@@ -930,6 +1011,10 @@ onMounted(async () => {
 // ============================================================
 
 onUnmounted(() => {
+  if (recognition) {
+    recognition.onresult = recognition.onerror = recognition.onend = null
+    recognition.abort()
+  }
 
   if (stateChannel) {
 
@@ -977,4 +1062,3 @@ onUnmounted(() => {
 }
 
 </style>
-```
