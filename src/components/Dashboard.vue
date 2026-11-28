@@ -468,161 +468,74 @@ const lastUpdateLabel = computed(() => {
 // REFRESH DATA
 // ============================================================
 
-async function refresh() {
+let stateRequest = null
+let stateRevision = 0
+let historyRequest = null
+let historyTimer = null
+let historyDirty = false
+let commandOnline = false
+let stateError = ''
 
-  try {
-
-    // ========================================================
-    // SMART CITY STATE
-    //
-    // TIDAK MENGGUNAKAN .single()
-    // supaya tidak menghasilkan 406
-    // ========================================================
-
-    const {
-      data,
-      error
-    } = await supabase
-
-      .from('smart_city_state')
-
-      .select('*')
-
-      .eq('id', 1)
-
-      .limit(1)
-
-
-    // ========================================================
-    // ERROR
-    // ========================================================
-
-    if (error) {
-
-      console.error(
-        'Gagal membaca smart_city_state:',
-        error
-      )
-
-      errorMessage.value =
-        `Gagal membaca smart_city_state: ${error.message}`
-
-      return
+function refreshState() {
+  if (stateRequest) return stateRequest
+  const revision = stateRevision
+  stateRequest = (async () => {
+    try {
+      const { data, error } = await supabase.from('smart_city_state')
+        .select('*').eq('id', 1).limit(1)
+      if (disposed || revision !== stateRevision) return
+      if (error) throw error
+      if (!data?.length) throw new Error('Baris id=1 belum tersedia.')
+      applyState(data[0])
+    } catch (error) {
+      if (disposed || revision !== stateRevision) return
+      stateError = 'Gagal membaca status perangkat: ' + error.message
+      errorMessage.value = stateError
     }
-
-
-    // ========================================================
-    // DATA TIDAK ADA
-    // ========================================================
-
-    if (!data || data.length === 0) {
-
-      errorMessage.value =
-        'Data smart_city_state dengan id=1 tidak ditemukan.'
-
-      return
-    }
-
-
-    // ========================================================
-    // UPDATE STATE
-    // ========================================================
-
-    state.value = {
-      ...state.value,
-      ...data[0]
-    }
-
-    lastUpdate.value = new Date()
-
-
-    // ========================================================
-    // COMMAND TERBARU
-    // ========================================================
-
-    const q = await supabase
-
-      .from('device_commands')
-
-      .select('*')
-
-      .order(
-        'created_at',
-        {
-          ascending: false
-        }
-      )
-
-      .limit(10)
-
-
-    if (!q.error) {
-
-      commands.value =
-        q.data || []
-
-    } else {
-
-      console.error(
-        'Gagal membaca device_commands:',
-        q.error
-      )
-
-    }
-
-
-    // ========================================================
-    // PENDING COMMAND COUNT
-    // ========================================================
-
-    const p = await supabase
-
-      .from('device_commands')
-
-      .select('*', {
-        count: 'exact',
-        head: true
-      })
-
-      .in(
-        'status',
-        [
-          'pending',
-          'sending',
-          'sent'
-        ]
-      )
-
-
-    if (!p.error) {
-
-      pendingCount.value =
-        p.count || 0
-
-    } else {
-
-      console.error(
-        'Gagal menghitung command:',
-        p.error
-      )
-
-    }
-
-
-  } catch (error) {
-
-    console.error(
-      'Refresh error:',
-      error
-    )
-
-    errorMessage.value =
-      `Terjadi kesalahan: ${error.message}`
-
-  }
-
+  })().finally(() => { stateRequest = null })
+  return stateRequest
 }
 
+function applyState(row) {
+  stateRevision++
+  state.value = { ...state.value, ...row }
+  lastUpdate.value = new Date()
+  loading.value = false
+  if (errorMessage.value === stateError) errorMessage.value = ''
+}
+
+function refreshHistory() {
+  if (historyRequest) return historyRequest
+  historyDirty = false
+  historyRequest = Promise.all([
+    supabase.from('device_commands').select('*')
+      .order('created_at', { ascending: false }).limit(10),
+    supabase.from('device_commands').select('id', { count: 'exact', head: true })
+      .in('status', ['pending', 'sending', 'sent'])
+  ]).then(([recent, pending]) => {
+    if (disposed) return
+    if (!recent.error) commands.value = recent.data || []
+    if (!pending.error) pendingCount.value = pending.count || 0
+  }).catch(error => console.error('Riwayat gagal dimuat:', error))
+    .finally(() => {
+      historyRequest = null
+      if (historyDirty && !disposed) scheduleHistory()
+    })
+  return historyRequest
+}
+
+function scheduleHistory() {
+  historyDirty = true
+  if (disposed || historyTimer || historyRequest) return
+  historyTimer = window.setTimeout(() => {
+    historyTimer = null
+    refreshHistory()
+  }, 200)
+}
+
+function refresh() {
+  return Promise.all([refreshState(), refreshHistory()])
+}
 
 // ============================================================
 // TOGGLE DEVICE
@@ -694,7 +607,7 @@ async function queueDevice(device, desired, voice = false) {
     // REFRESH
     // ========================================================
 
-    await refresh()
+    scheduleHistory()
     return voice ? data.id : true
 
 
@@ -916,15 +829,13 @@ let refreshTimer = null
 // ON MOUNTED
 // ============================================================
 
-onMounted(async () => {
+onMounted(() => {
 
   // ==========================================================
   // INITIAL LOAD
   // ==========================================================
 
-  await refresh()
-
-  loading.value = false
+  refresh()
 
 
   // ==========================================================
@@ -964,13 +875,7 @@ onMounted(async () => {
           payload.new
         ) {
 
-          state.value = {
-            ...state.value,
-            ...payload.new
-          }
-
-          lastUpdate.value =
-            new Date()
+          applyState(payload.new)
 
         }
 
@@ -1007,20 +912,12 @@ onMounted(async () => {
         schema: 'public',
         table: 'device_commands'
       },
-      async payload => {
-
-        console.log(
-          '[Realtime] device_commands:',
-          payload
-        )
-
-        await refresh()
-
-      }
+      scheduleHistory
     )
 
     .subscribe(status => {
 
+      commandOnline = status === 'SUBSCRIBED'
       console.log(
         '[Realtime] Command:',
         status
@@ -1036,11 +933,12 @@ onMounted(async () => {
   // dashboard tetap membaca database.
   // ==========================================================
 
-  refreshTimer =
-    window.setInterval(
-      refresh,
-      2000
-    )
+  let ticks = 0
+  refreshTimer = window.setInterval(() => {
+    ticks++
+    if (loading.value || !realtimeOnline.value || ticks % 10 === 0) refreshState()
+    if (!commandOnline || ticks % 10 === 0) refreshHistory()
+  }, 3000)
 
 })
 
@@ -1051,6 +949,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   disposed = true
+  window.clearTimeout(historyTimer)
   if (recognition) {
     recognition.onresult = recognition.onerror = recognition.onend = null
     recognition.abort()
