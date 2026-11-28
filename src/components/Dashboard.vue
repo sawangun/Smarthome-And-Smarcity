@@ -157,6 +157,7 @@
               :disabled="!voiceAvailable || listening || waitingVoice || !!busy" @click="listen">
               {{ listening ? 'Mendengarkan…' : '🎙 Perintah suara' }}
             </button>
+            <p class="mt-2 text-sm text-slate-400">Jemuran: ucapkan “keluarkan jemuran” atau “tarik jemuran”.</p>
             <p class="mt-2 text-sm text-slate-300" role="status">{{ voiceMessage }}</p>
           </section>
 
@@ -772,8 +773,8 @@ function parseVoice(text) {
   if (lamp) return ['lampu_' + lamp[2], /^(nyala|hidup)/.test(lamp[1])]
   const door = /^(buka|bukakan|tutup|tutupkan) pintu(?: rumah)?$/.exec(phrase)
   if (door) return ['pintu', door[1].startsWith('buka')]
-  const laundry = /^(keluarkan|keluarin|tarik|masukkan|masukin) jemuran$/.exec(phrase)
-  if (laundry) return ['jemuran', laundry[1].startsWith('keluar')]
+  const laundry = /^(keluarkan|keluarin|buka|tarik|masukkan|masukin|tutup) jemuran$/.exec(phrase)
+  if (laundry) return ['jemuran', laundry[1] === 'buka' || laundry[1].startsWith('keluar')]
   return null
 }
 
