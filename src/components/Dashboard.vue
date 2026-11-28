@@ -154,7 +154,7 @@
 
           <section class="mb-5 rounded-2xl border border-indigo-400/30 p-4">
             <button type="button" class="rounded-xl bg-indigo-600 px-4 py-2 font-bold disabled:opacity-50"
-              :disabled="!voiceAvailable || listening || !!busy" @click="listen">
+              :disabled="!voiceAvailable || listening || waitingVoice || !!busy" @click="listen">
               {{ listening ? 'Mendengarkan…' : '🎙 Perintah suara' }}
             </button>
             <p class="mt-2 text-sm text-slate-300" role="status">{{ voiceMessage }}</p>
@@ -648,7 +648,7 @@ function toggleDevice(device) {
   return queueDevice(device, !Boolean(state.value[device]))
 }
 
-async function queueDevice(device, desired) {
+async function queueDevice(device, desired, voice = false) {
 
   if (busy.value) {
     return
@@ -666,22 +666,10 @@ async function queueDevice(device, desired) {
     // INSERT COMMAND
     // ========================================================
 
-    const {
-      error
-    } = await supabase
-
-      .from('device_commands')
-
-      .insert({
-
-        device: device,
-
-        desired_state: desired,
-
-        status: 'pending'
-
-      })
-
+    const request = supabase.from('device_commands').insert({
+      device, desired_state: desired, status: 'pending'
+    })
+    const { data, error } = await (voice ? request.select('id').single() : request)
 
     // ========================================================
     // ERROR
@@ -706,7 +694,7 @@ async function queueDevice(device, desired) {
     // ========================================================
 
     await refresh()
-    return true
+    return voice ? data.id : true
 
 
   } catch (error) {
@@ -738,6 +726,44 @@ const voiceMessage = ref(voiceAvailable
   ? 'Tekan mikrofon, lalu ucapkan satu perintah, misalnya “nyalakan lampu jalan”.'
   : 'Untuk memakai mikrofon, buka dashboard melalui HTTPS atau localhost di browser yang mendukung pengenalan suara.')
 let recognition = null
+let disposed = false
+const waitingVoice = ref(false)
+const spokenActions = {
+  pintu: ['ditutup', 'dibuka'],
+  jemuran: ['ditarik', 'dikeluarkan'],
+  lampu_rumah: ['dimatikan', 'dinyalakan'],
+  lampu_jalan: ['dimatikan', 'dinyalakan']
+}
+
+async function confirmVoice(id, device, desired) {
+  const deadline = Date.now() + 90000
+  while (!disposed && Date.now() < deadline) {
+    const { data } = await supabase.from('device_commands')
+      .select('status').eq('id', id).limit(1)
+    if (disposed) return
+    const status = data?.[0]?.status
+    if (status === 'failed') {
+      voiceMessage.value = 'Perintah gagal dijalankan.'
+      return
+    }
+    if (status === 'completed') {
+      const sentence = devices[device].name + ' berhasil ' +
+        spokenActions[device][Number(desired)] + '.'
+      voiceMessage.value = sentence
+      if (window.speechSynthesis && window.SpeechSynthesisUtterance) {
+        const speech = new window.SpeechSynthesisUtterance(sentence)
+        speech.lang = 'id-ID'
+        speech.onerror = () => { if (!disposed) voiceMessage.value = sentence + ' Audio gagal diputar.' }
+        window.speechSynthesis.speak(speech)
+      } else {
+        voiceMessage.value += ' Browser ini tidak mendukung pembacaan suara.'
+      }
+      return
+    }
+    await new Promise(resolve => setTimeout(resolve, 1500))
+  }
+  if (!disposed) voiceMessage.value = 'Belum ada konfirmasi. Cek riwayat perintah.'
+}
 
 function parseVoice(text) {
   const phrase = text.toLowerCase().trim().replace(/[.!?,]+$/g, '').trim()
@@ -752,7 +778,7 @@ function parseVoice(text) {
 }
 
 function listen() {
-  if (!voiceAvailable || recognition || busy.value) return
+  if (!voiceAvailable || recognition || waitingVoice.value || busy.value) return
   const session = new Recognition()
   recognition = session
   session.lang = 'id-ID'
@@ -777,8 +803,20 @@ function listen() {
       return
     }
     voiceMessage.value = 'Terdengar “' + text + '”. Mengirim perintah…'
-    const queued = await queueDevice(...command)
-    voiceMessage.value = queued ? '“' + text + '” masuk antrean.' : 'Gagal mengirim perintah. Coba lagi.'
+    waitingVoice.value = true
+    try {
+      const id = await queueDevice(...command, true)
+      if (id == null) {
+        voiceMessage.value = 'Gagal mengirim perintah. Coba lagi.'
+        return
+      }
+      voiceMessage.value = 'Menunggu konfirmasi ESP32…'
+      await confirmVoice(id, ...command)
+    } catch {
+      voiceMessage.value = 'Konfirmasi belum terbaca. Cek riwayat perintah.'
+    } finally {
+      waitingVoice.value = false
+    }
   }
   session.onerror = event => {
     if (handled) return
@@ -1011,6 +1049,7 @@ onMounted(async () => {
 // ============================================================
 
 onUnmounted(() => {
+  disposed = true
   if (recognition) {
     recognition.onresult = recognition.onerror = recognition.onend = null
     recognition.abort()
